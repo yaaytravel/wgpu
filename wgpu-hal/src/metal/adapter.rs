@@ -847,7 +847,10 @@ impl super::CapabilitiesQuery {
             MTLLanguageVersion::Version1_0
         };
 
-        let is_virtual = device.name().to_string().to_lowercase().contains("virtual");
+        // Patched (yaay-map): the iOS simulator's MTLSimDriver aborts on the ICB probe too
+        // ("Apple iOS simulator GPU"), so treat it like Apple's paravirtual device.
+        let device_name = device.name().to_string().to_lowercase();
+        let is_virtual = device_name.contains("virtual") || device_name.contains("simulator");
 
         // Static preconditions for lowering multi-draws to render ICBs. The
         // `available!` floor is the API availability of the two selectors the
