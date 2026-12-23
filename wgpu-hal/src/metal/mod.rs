@@ -525,6 +525,7 @@ impl Queue {
                 pending_waits: Mutex::new(Vec::new()),
                 pending_signals: Mutex::new(Vec::new()),
                 relay: OnceCell::new(),
+                command_times: Arc::new(CommandTimes::default()),
             }),
             timestamp_period,
             icb: None,
@@ -533,6 +534,24 @@ impl Queue {
 
     pub fn as_raw(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
         &self.shared.raw
+    }
+
+    /// Turns on or off recording how long the GPU spent on each command buffer submitted through
+    /// [`crate::Queue::submit`] (`GPUEndTime - GPUStartTime`). Turning it off drops what was kept.
+    pub fn set_command_buffer_timing(&self, on: bool) {
+        self.shared
+            .command_times
+            .on
+            .store(on, atomic::Ordering::Release);
+        if !on {
+            self.shared.command_times.done.lock().clear();
+        }
+    }
+
+    /// GPU times in milliseconds of the command buffers that completed since the last call,
+    /// oldest first. Empty unless [`Self::set_command_buffer_timing`] turned timing on.
+    pub fn take_command_buffer_times(&self) -> Vec<f64> {
+        core::mem::take(&mut *self.shared.command_times.done.lock())
     }
 
     /// Enable strict GPU-side ordering for [`Self::add_wait_event`].
@@ -636,6 +655,17 @@ impl Queue {
     }
 }
 
+/// The most GPU times [`CommandTimes`] keeps before the oldest are dropped.
+const COMMAND_TIMES_KEPT: usize = 1024;
+
+/// GPU time of each submitted command buffer, read from `GPUStartTime` and `GPUEndTime` in its
+/// completion handler. Unlike timestamp queries, these work on every Apple GPU.
+#[derive(Debug, Default)]
+struct CommandTimes {
+    on: atomic::AtomicBool,
+    done: Mutex<Vec<f64>>,
+}
+
 type PendingEvents = Mutex<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
 
 /// Internal relay used by [`Queue::enable_strict_event_sync`] to chain
@@ -671,6 +701,8 @@ pub struct QueueShared {
     pending_waits: PendingEvents,
     pending_signals: PendingEvents,
     relay: OnceCell<Relay>,
+    /// GPU time per submitted command buffer, when [`Queue::set_command_buffer_timing`] turned it on.
+    command_times: Arc<CommandTimes>,
 }
 
 #[derive(Debug)]
@@ -787,12 +819,32 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
-                    let mut value = fence_sync.0.lock();
-                    *value = (*value).max(signal_value);
-                    drop(value);
-                    fence_sync.1.notify_all();
-                });
+                let times = self
+                    .shared
+                    .command_times
+                    .on
+                    .load(atomic::Ordering::Acquire)
+                    .then(|| Arc::clone(&self.shared.command_times));
+                let block = block2::RcBlock::new(
+                    move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        if let Some(times) = &times {
+                            // SAFETY: Metal passes the completed command buffer, alive for the call.
+                            let cmd_buf = unsafe { cmd_buf.as_ref() };
+                            let (start, end) = (cmd_buf.GPUStartTime(), cmd_buf.GPUEndTime());
+                            if start > 0.0 && end > start {
+                                let mut done = times.done.lock();
+                                if done.len() >= COMMAND_TIMES_KEPT {
+                                    done.remove(0);
+                                }
+                                done.push((end - start) * 1000.0);
+                            }
+                        }
+                        let mut value = fence_sync.0.lock();
+                        *value = (*value).max(signal_value);
+                        drop(value);
+                        fence_sync.1.notify_all();
+                    },
+                );
 
                 let raw = match command_buffers.last() {
                     Some(&cmd_buf) => cmd_buf.raw.clone(),
