@@ -536,8 +536,9 @@ impl Queue {
         &self.shared.raw
     }
 
-    /// Turns on or off recording how long the GPU spent on each command buffer submitted through
-    /// [`crate::Queue::submit`] (`GPUEndTime - GPUStartTime`). Turning it off drops what was kept.
+    /// Turns on or off recording how long the GPU spent on each [`crate::Queue::submit`], from the
+    /// first command buffer's `GPUStartTime` to the last one's `GPUEndTime`. Turning it off drops
+    /// what was kept.
     pub fn set_command_buffer_timing(&self, on: bool) {
         self.shared
             .command_times
@@ -548,7 +549,7 @@ impl Queue {
         }
     }
 
-    /// GPU times in milliseconds of the command buffers that completed since the last call,
+    /// GPU times in milliseconds of the submits that completed since the last call,
     /// oldest first. Empty unless [`Self::set_command_buffer_timing`] turned timing on.
     pub fn take_command_buffer_times(&self) -> Vec<f64> {
         core::mem::take(&mut *self.shared.command_times.done.lock())
@@ -658,8 +659,8 @@ impl Queue {
 /// The most GPU times [`CommandTimes`] keeps before the oldest are dropped.
 const COMMAND_TIMES_KEPT: usize = 1024;
 
-/// GPU time of each submitted command buffer, read from `GPUStartTime` and `GPUEndTime` in its
-/// completion handler. Unlike timestamp queries, these work on every Apple GPU.
+/// GPU time of each submit, from its first command buffer's `GPUStartTime` to its last one's
+/// `GPUEndTime`, read in the last one's completion handler. Unlike timestamp queries, these work on every Apple GPU.
 #[derive(Debug, Default)]
 struct CommandTimes {
     on: atomic::AtomicBool,
@@ -819,18 +820,18 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
-                let times = self
-                    .shared
-                    .command_times
-                    .on
-                    .load(atomic::Ordering::Acquire)
-                    .then(|| Arc::clone(&self.shared.command_times));
+                // Timed from the first command buffer's start: the last one is often wgpu-core's
+                // empty "Finalize" buffer after a frame drawn to a surface.
+                let times = command_buffers
+                    .first()
+                    .filter(|_| self.shared.command_times.on.load(atomic::Ordering::Acquire))
+                    .map(|first| (Arc::clone(&self.shared.command_times), first.raw.clone()));
                 let block = block2::RcBlock::new(
                     move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                        if let Some(times) = &times {
+                        if let Some((times, first)) = &times {
                             // SAFETY: Metal passes the completed command buffer, alive for the call.
                             let cmd_buf = unsafe { cmd_buf.as_ref() };
-                            let (start, end) = (cmd_buf.GPUStartTime(), cmd_buf.GPUEndTime());
+                            let (start, end) = (first.GPUStartTime(), cmd_buf.GPUEndTime());
                             if start > 0.0 && end > start {
                                 let mut done = times.done.lock();
                                 if done.len() >= COMMAND_TIMES_KEPT {
