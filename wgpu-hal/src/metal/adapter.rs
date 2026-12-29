@@ -217,6 +217,7 @@ impl crate::Adapter for super::Adapter {
                         pending_signals: Mutex::new(Vec::new()),
                         relay: OnceCell::new(),
                         command_times: Arc::new(super::CommandTimes::default()),
+                        failed_command_buffers: Arc::new(atomic::AtomicU64::new(0)),
                     }),
                     timestamp_period,
                     icb,
