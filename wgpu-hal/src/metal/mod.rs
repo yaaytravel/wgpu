@@ -48,12 +48,13 @@ use objc2::{
 use objc2_foundation::{ns_string, NSString};
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLArgumentBuffersTier,
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode,
-    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType, MTLLanguageVersion, MTLLibrary,
-    MTLPrimitiveType, MTLReadWriteTextureTier, MTLRenderCommandEncoder, MTLRenderPipelineState,
-    MTLRenderStages, MTLResource, MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize,
-    MTLTexture, MTLTextureType, MTLTriangleFillMode, MTLWinding,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode,
+    MTLDepthClipMode, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType,
+    MTLLanguageVersion, MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier,
+    MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages, MTLResource,
+    MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType,
+    MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
 use wgpu_sync::{atomic, Condvar, Mutex, OnceCell, RwLock};
@@ -526,6 +527,7 @@ impl Queue {
                 pending_signals: Mutex::new(Vec::new()),
                 relay: OnceCell::new(),
                 command_times: Arc::new(CommandTimes::default()),
+                failed_command_buffers: Arc::new(atomic::AtomicU64::new(0)),
             }),
             timestamp_period,
             icb: None,
@@ -553,6 +555,15 @@ impl Queue {
     /// oldest first. Empty unless [`Self::set_command_buffer_timing`] turned timing on.
     pub fn take_command_buffer_times(&self) -> Vec<f64> {
         core::mem::take(&mut *self.shared.command_times.done.lock())
+    }
+
+    /// How many submitted command buffers Metal gave up on, since the queue was made. What such a
+    /// buffer copied or drew is lost with no error from wgpu: iOS refuses GPU work of an app in
+    /// the background, for example. A caller that sees this grow uploads its data again.
+    pub fn failed_command_buffers(&self) -> u64 {
+        self.shared
+            .failed_command_buffers
+            .load(atomic::Ordering::Acquire)
     }
 
     /// Enable strict GPU-side ordering for [`Self::add_wait_event`].
@@ -688,6 +699,14 @@ struct Relay {
     commit_lock: Mutex<()>,
 }
 
+/// Adds one to `failures` if Metal gave up on the completed `cmd_buf`.
+fn count_failure(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>, failures: &atomic::AtomicU64) {
+    if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        failures.fetch_add(1, atomic::Ordering::AcqRel);
+        log::warn!("a command buffer failed: {:?}", cmd_buf.error());
+    }
+}
+
 #[derive(Debug)]
 pub struct QueueShared {
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -704,6 +723,8 @@ pub struct QueueShared {
     relay: OnceCell<Relay>,
     /// GPU time per submitted command buffer, when [`Queue::set_command_buffer_timing`] turned it on.
     command_times: Arc<CommandTimes>,
+    /// See [`Queue::failed_command_buffers`].
+    failed_command_buffers: Arc<atomic::AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -820,6 +841,7 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
+                let failures = Arc::clone(&self.shared.failed_command_buffers);
                 // Timed from the first command buffer's start: the last one is often wgpu-core's
                 // empty "Finalize" buffer after a frame drawn to a surface.
                 let times = command_buffers
@@ -828,9 +850,12 @@ impl crate::Queue for Queue {
                     .map(|first| (Arc::clone(&self.shared.command_times), first.raw.clone()));
                 let block = block2::RcBlock::new(
                     move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        // SAFETY: Metal passes the completed command buffer, alive for the call.
+                        let cmd_buf = unsafe { cmd_buf.as_ref() };
+                        // Counted before the fence below is signalled, so whoever waits for this
+                        // submit sees it.
+                        count_failure(cmd_buf, &failures);
                         if let Some((times, first)) = &times {
-                            // SAFETY: Metal passes the completed command buffer, alive for the call.
-                            let cmd_buf = unsafe { cmd_buf.as_ref() };
                             let (start, end) = (first.GPUStartTime(), cmd_buf.GPUEndTime());
                             if start > 0.0 && end > start {
                                 let mut done = times.done.lock();
@@ -880,6 +905,25 @@ impl crate::Queue for Queue {
                     None => Some(raw),
                 }
             };
+
+            // The last one is counted by the handler above.
+            if let Some((_, earlier)) = command_buffers.split_last() {
+                for cmd_buffer in earlier {
+                    let failures = Arc::clone(&self.shared.failed_command_buffers);
+                    let block = block2::RcBlock::new(
+                        move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                            // SAFETY: Metal passes the completed command buffer, alive for the call.
+                            count_failure(unsafe { cmd_buf.as_ref() }, &failures);
+                        },
+                    );
+                    // SAFETY: the block is valid, and Metal copies it before the call returns.
+                    unsafe {
+                        cmd_buffer
+                            .raw
+                            .addCompletedHandler(block2::RcBlock::as_ptr(&block))
+                    };
+                }
+            }
 
             for cmd_buffer in command_buffers {
                 cmd_buffer.raw.commit();
